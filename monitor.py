@@ -41,6 +41,8 @@ HISTORY_FILE = "data/history.csv"
 CHAT_FILE = "data/chat_id.txt"
 SETTINGS_FILE = "data/settings.json"
 CATS_FILE = "data/cats.json"
+FAILS_FILE = "data/fetch_fails.txt"  # كام مرة ورا بعض الموقع مفتحش
+FAILS_BEFORE_ALERT = 4  # 4 مرات = حوالي ساعتين، بعدها التشغيل يظهر فاشل في GitHub
 CAIRO = timezone(timedelta(hours=2))
 os.makedirs("data", exist_ok=True)
 
@@ -56,15 +58,18 @@ TOKEN = os.environ.get("TELEGRAM_TOKEN", "").strip()
 
 # ---------- قراءة الموقع ----------
 
-def get(url, tries=3):
+def get(url, tries=4, need_items=False):
+    """need_items: الصفحة لازم يكون فيها منتجات (الموقع أحيانًا بيرجع صفحة فاضية لما يتزنق)"""
     for i in range(tries):
         try:
-            r = requests.get(url, headers=HEADERS, timeout=40)
-            if r.status_code == 200 and ("product_price" in r.text or "نعرض" in r.text):
+            r = requests.get(url, headers=HEADERS, timeout=(15, 40))
+            ok = parse(r.text) if need_items else ("product_price" in r.text or "نعرض" in r.text)
+            if r.status_code == 200 and ok:
                 return r.text
         except requests.RequestException:
             pass
-        time.sleep(3 * (i + 1))
+        if i < tries - 1:
+            time.sleep(5 * 2 ** i)  # 5 ثم 10 ثم 20 ثانية
     raise RuntimeError(f"فشل تحميل {url}")
 
 
@@ -87,8 +92,8 @@ def fetch_category(slug):
     m = TOTAL_RE.search(page_text(first))
     expected, pages = (int(m.group(1)), int(m.group(2))) if m else (None, 1)
     urls = [BASE + slug + f".html?page={p}" for p in range(2, pages + 1)]
-    with ThreadPoolExecutor(max_workers=4) as ex:
-        rest = list(ex.map(get, urls))
+    with ThreadPoolExecutor(max_workers=3) as ex:  # أقل ضغط على الموقع
+        rest = list(ex.map(lambda u: get(u, need_items=True), urls))
     items = []
     for h in [first] + rest:
         items += parse(h)
@@ -121,8 +126,16 @@ def collect():
 # ---------- تيليجرام ----------
 
 def tg(method, **data):
-    r = requests.post(f"https://api.telegram.org/bot{TOKEN}/{method}", data=data, timeout=30)
-    return r.json()
+    """بيعيد المحاولة لو النت قطع، ولو فشل خالص بيرجع ok=False بدل ما يوقع التشغيل كله"""
+    for i in range(3):
+        try:
+            r = requests.post(f"https://api.telegram.org/bot{TOKEN}/{method}", data=data, timeout=30)
+            return r.json()
+        except (requests.RequestException, ValueError) as e:
+            err = repr(e)
+            time.sleep(3 * (i + 1))
+    print(f"TELEGRAM ERROR ({method}):", err)
+    return {"ok": False, "description": err}
 
 
 def chat_id():
@@ -359,8 +372,13 @@ def main():
     try:
         new, cats = collect()
     except Exception as e:  # الموقع واقع أو اتغير: منسجلش حاجة غلط
-        print("ERROR:", e)
-        sys.exit(1)
+        fails = int(open(FAILS_FILE).read().strip() or 0) + 1 if os.path.exists(FAILS_FILE) else 1
+        open(FAILS_FILE, "w").write(str(fails))
+        print(f"ERROR ({fails} مرة ورا بعض):", e)
+        # مرة ولا اتنين = الموقع اتزنق شوية، نجرب في المرة الجاية من غير ما نعلّم التشغيل فاشل
+        sys.exit(1 if fails >= FAILS_BEFORE_ALERT else 0)
+    if os.path.exists(FAILS_FILE):
+        os.remove(FAILS_FILE)
 
     old = json.load(open(STATE_FILE, encoding="utf-8")) if os.path.exists(STATE_FILE) else None
     old_cats = json.load(open(CATS_FILE, encoding="utf-8")) if os.path.exists(CATS_FILE) else {}
